@@ -1,0 +1,2 @@
+# Only ONE Python package is needed. Everything else is the Python standard library.
+pyodbc>=5.0
