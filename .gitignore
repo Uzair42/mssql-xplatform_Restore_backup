@@ -1,1 +1,3 @@
 __pycache__/*
+*.cpython-314.__pycache__
+*.pyc
