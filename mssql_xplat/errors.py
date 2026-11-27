@@ -13,9 +13,9 @@ SQL_ERRORS = {
     3201: ("SQL Server could not open the backup file",
            "The SQL Server SERVICE opens the file, not you and not this tool. The path must exist on the SQL Server "
            "machine and the service account must be allowed to read it.",
-           "Check spelling (Linux paths are case-sensitive). Linux: sudo mv file.bak /var/opt/mssql/data/ && "
-           "sudo chown mssql:mssql /var/opt/mssql/data/file.bak . Windows: give the SQL Server service account "
-           "Read permission on the folder."),
+           "Check spelling (Linux paths are case-sensitive). EASIEST: use the 'Move / hand-off' tab to copy the file into the SQL Server folder - "
+           "the tool sets the right owner (Linux: mssql) or grants the service account Read (Windows). Manual Linux fix: "
+           "sudo cp file.bak /var/opt/mssql/backups/ && sudo chown mssql:mssql /var/opt/mssql/backups/file.bak"),
     3241: ("The file is not a valid, complete SQL Server backup",
            "Either it is not a .bak made by SQL Server, the copy was cut short/corrupted, or it is only one stripe "
            "of a multi-file backup.", "Re-copy the file and compare checksums (sha256sum / Get-FileHash). For striped "

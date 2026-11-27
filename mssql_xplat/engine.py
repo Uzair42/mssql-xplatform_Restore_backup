@@ -81,6 +81,8 @@ class Job:
     def __init__(self):
         self.id = uuid.uuid4().hex[:12]
         self.lines, self.status, self.percent, self.eta = [], "running", None, None
+        self.result = None      # e.g. {"path": "..."} filled by backup / move jobs so the page can continue the workflow
+        self.need_sudo = False  # set when a move failed only because administrator rights are missing
         self._lock = threading.Lock()
 
     def log(self, level, title, why="", fix=""):
@@ -99,8 +101,8 @@ class Job:
 
     def snapshot(self, since=0):
         with self._lock:
-            return {"status": self.status, "percent": self.percent, "eta": self.eta,
-                    "lines": self.lines[since:], "next": len(self.lines)}
+            return {"status": self.status, "percent": self.percent, "eta": self.eta, "result": self.result,
+                    "need_sudo": self.need_sudo, "lines": self.lines[since:], "next": len(self.lines)}
 
 
 class ConsoleJob(Job):
@@ -246,6 +248,15 @@ def list_databases(conn):
     return [r["name"] for r in query(conn, "SELECT name FROM sys.databases WHERE state = 0 AND database_id <> 2 ORDER BY name")]
 
 
+def get_service_account(conn):
+    """Windows account the SQL Server service runs as (it is the account that must be allowed to read the .bak)."""
+    try:
+        r = query(conn, "SELECT TOP 1 service_account AS a FROM sys.dm_server_services WHERE servicename LIKE 'SQL Server (%'")
+        return r[0]["a"] if r else None
+    except Exception:
+        return None
+
+
 def file_exists(conn, path):
     """
     Ask SQL Server (not Python!) whether a path exists - because the SQL Server service is the one that
@@ -378,8 +389,8 @@ def build_plan(conn, p):
                 "block", f"SQL Server cannot see '{f}'",
                 "Either the file is not there, the name differs in upper/lower case (Linux is case-sensitive), or the SQL Server "
                 "service account has no permission to the folder.",
-                "Linux: sudo chown mssql:mssql <file> and make sure every parent folder is searchable (chmod o+x). "
-                "Windows: grant the SQL Server service account Read on the folder."))
+                "EASIEST: open the 'Move / hand-off' tab and copy the file into the SQL Server folder - the tool fixes the permissions for you "
+                "(Linux: owner mssql; Windows: grants the SQL Server service account Read)."))
     if unknown:
         F.append(finding("info", "Could not pre-check that the file exists",
                          "xp_fileexist is not available to this login, so existence will be checked by the restore itself.", ""))
@@ -807,13 +818,15 @@ def execute_backup(cfg, payload, job):
             job.log("step", "Verifying the new file (RESTORE VERIFYONLY)", "Proves the file can be read back completely.")
             run_statement(conn, f"RESTORE VERIFYONLY FROM DISK = {qlit(target)} WITH CHECKSUM;")
             job.log("ok", "Verification passed")
+        job.result = {"path": target, "database": db}
         h = read_headers(conn, [target])[-1]
         job.log("ok", f"File: {target}  ({versions.human_bytes(h.get('BackupSize'))}, "
                       f"{'compressed ' + versions.human_bytes(h.get('CompressedBackupSize')) if h.get('Compressed') else 'not compressed'})")
         move_hint = ("Linux: the file is owned by 'mssql'; to copy it out use  sudo cp  then  sudo chown $USER  (or scp as root)."
                      if srv["style"] == "posix" else "Windows: copy it with Explorer/robocopy/scp; the file is readable by administrators.")
-        job.log("info", "Next: copy this file to the other machine and restore it with this tool",
-                "No conversion of the file is needed - the tool rewrites the file paths at restore time. " + move_hint)
+        job.log("info", "Next: open the 'Move / hand-off' tab to put this backup on your Desktop, ready for the other platform",
+                "The file itself needs no conversion. The hand-off package adds a restore script written for the platform you choose, "
+                "and the tool handles the file permissions. " + move_hint)
         job.finish("done")
     except Exception as e:
         job.log_exception(e)

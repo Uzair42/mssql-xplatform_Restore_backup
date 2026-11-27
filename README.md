@@ -7,7 +7,7 @@ A small Python tool with a **browser interface** that:
 3. **Restores** the database and tells you, in plain words, **what is happening and why**.
 4. **Creates a portable backup** on either OS (Ubuntu or Windows) that you can restore on the other one.
 
-> **Honest status.** The logic (path rewriting, version rules, T-SQL generation, error explanations) is covered by 20 automated tests that run with a *simulated* server. I could not run it against a real SQL Server instance while writing it. So: **first use "Analyze" / `inspect` (read-only)**, and test on a copy before production. Section 12 lists known limits.
+> **Honest status.** The logic (path rewriting, version rules, T-SQL generation, error explanations) is covered by 33 automated tests that run with a *simulated* server. I could not run it against a real SQL Server instance while writing it. So: **first use "Analyze" / `inspect` (read-only)**, and test on a copy before production. Section 12 lists known limits.
 
 ---
 
@@ -146,36 +146,110 @@ Password: `--password`, or env `MSSQL_PASSWORD`, or a hidden prompt.
 
 ---
 
+## 4a. Moving files and fixing permissions (the **Move / hand-off** tab)
+
+### Why file moves fail (plain words)
+The `.bak` is opened by the **SQL Server service**, not by you. That service is a different "user" from you:
+
+| | Who opens the file | What it cannot do | What YOU cannot do |
+|---|---|---|---|
+| **Linux** | user `mssql` | read `/home/you/Desktop` (private to you) | write into `/var/opt/mssql/...` (owned by `mssql`) |
+| **Windows** | service account, usually `NT SERVICE\MSSQLSERVER` | read `C:\Users\you\Desktop` or Downloads | write into `C:\Program Files\...\MSSQL\Backup` without Administrator |
+
+So "copy it to the SQL Server folder" needs extra rights, and "copy it out to the Desktop" needs a copy that is **owned by you**. The tool does both, in this order (first that works wins):
+
+1. **Plain copy** — if the permissions already allow it (e.g. after the one-time setup below). No password, no prompt.
+2. **Linux: `sudo`** — `sudo install -o OWNER -g GROUP -m MODE source destination`. `install` copies the file **and** sets its owner/permissions in one step: *into* SQL Server's folder the owner becomes `mssql` (mode 640); *out* to a Desktop the owner becomes the chosen user (mode 600). If sudo needs a password the page asks for it (used once, sent to `sudo` on its input, never stored or logged).
+   **Windows: administrator prompt** — a normal Windows "Yes/No" (UAC) prompt; the elevated helper copies the file and runs `icacls` to give the SQL Server service account **Read**.
+3. **If neither works** you get the exact commands to type yourself (§4a-4).
+
+Safety rules built in: copy → **verify size** (optionally SHA-256) → only then delete the original (for *Move*); existing files are never overwritten silently; a copy is never reported as "done" if sizes differ.
+
+### 4a-1. One-time permission setup (recommended)
+Press **One-time permission setup** (Move tab) — or run the commands yourself:
+
+```bash
+# Linux
+sudo mkdir -p /var/opt/mssql/backups
+sudo chown mssql:mssql /var/opt/mssql/backups
+sudo chmod 2770 /var/opt/mssql/backups      # the "2" (setgid) makes new files inherit group mssql
+sudo usermod -aG mssql $USER                # then log out and in again (or: newgrp mssql)
+```
+```powershell
+# Windows (Administrator PowerShell)
+New-Item -ItemType Directory -Force C:\SQLBackups
+icacls C:\SQLBackups /grant "NT SERVICE\MSSQLSERVER:(OI)(CI)(M)"
+```
+After this, **both you and SQL Server can read/write that folder**; copying in and out needs no password. Optional (Linux) — make SQL Server use it for its own backups:
+`sudo /opt/mssql/bin/mssql-conf set filelocations.defaultbackupdir /var/opt/mssql/backups && sudo systemctl restart mssql-server`.
+(Named Windows instance? The account is `NT SERVICE\MSSQL$INSTANCENAME`; the tool reads the real one from `sys.dm_server_services`.)
+
+### 4a-2. A. Move one file (any direction)
+| You want | Choose | What happens |
+|---|---|---|
+| File on my Desktop → restore it | Direction **INTO the SQL Server folder** | Copy lands in the SQL Server folder (default: the instance's backup folder), owned by `mssql` / readable by the service account. The path is added to the Restore tab automatically. |
+| Backup made by SQL Server → give it to me / another user | Direction **OUT of the SQL Server folder** | A copy owned by *you* (or the user whose Desktop you pick) appears on the Desktop. |
+
+*Quick pick: a user's Desktop* lists every user on the computer. Writing to **another user's** Desktop needs the admin step above (sudo / UAC) — the tool does it and sets that user as the owner.
+Copy keeps the original; Move deletes it only after verification.
+
+### 4a-3. B. Prepare a ready-to-restore package for another platform
+This is the step that makes the other person's life easy. After creating a backup, the page offers **"Next: put it on a Desktop, ready for the other platform"**. It asks **"Who will restore it? Windows or Linux"** and **"where will the file sit on that machine"**, then builds a folder on the Desktop you choose:
+
+```
+Sales_for_windows_20261127_101500/
+  Sales_20261127_..._sql16_linux.bak     the backup, untouched
+  RESTORE_Sales.sql                      restore script written for the chosen platform
+  README-RESTORE.txt                     3-step instructions for that platform (incl. the exact icacls / chown command)
+  manifest.json                          source version, minimum target version, file list
+  SHA256SUMS.txt                         checksum so they can prove the copy is intact
+```
+**What "change the path for the platform" means here.** The old paths live *inside* the backup's checksummed metadata; editing them would corrupt the file, and SQL Server provides no supported way to do it. The supported mechanism is `RESTORE ... WITH MOVE`, so the package contains a script that does that **for the chosen platform**:
+- the script refers to the backup at the path you gave for the other machine (e.g. `C:\SQLBackups\Sales.bak`);
+- it asks **that server** for its own default data/log folders (`SERVERPROPERTY('InstanceDefaultDataPath')`), so one script works on any Windows (or Linux) server without editing a path;
+- it checks the server version first (clear message if the server is too old), refuses to overwrite an existing database unless `@Replace = 1`, and prints the exact `RESTORE` it runs.
+
+The Windows person's steps: copy the `.bak` to the folder named in `README-RESTORE.txt`, open `RESTORE_*.sql` in SSMS, check three lines at the top, press **Execute**. Alternatively use SSMS's *Restore Database…* wizard (instructions included) — if its *Files* page shows `/var/opt/mssql/...` paths, tick *Relocate all files to folder* (if shown) or type the Windows folders; the script avoids that step.
+
+### 4a-4. Do it by hand (if the tool can't)
+```bash
+# Linux: Desktop -> SQL Server folder
+sudo install -d -o mssql -g mssql -m 750 /var/opt/mssql/backups
+sudo install -o mssql -g mssql -m 640 ~/Desktop/Sales.bak /var/opt/mssql/backups/
+
+# Linux: SQL Server folder -> a user's Desktop (owner = that user)
+sudo install -o alice -g alice -m 600 /var/opt/mssql/backups/Sales.bak /home/alice/Desktop/
+```
+```powershell
+# Windows (Administrator PowerShell): Desktop -> SQL Server-readable folder
+New-Item -ItemType Directory -Force C:\SQLBackups
+Copy-Item "$env:USERPROFILE\Desktop\Sales.bak" C:\SQLBackups\
+icacls C:\SQLBackups /grant "NT SERVICE\MSSQLSERVER:(OI)(CI)R"
+
+# Windows: SQL Server folder -> another user's Desktop
+Copy-Item "C:\SQLBackups\Sales.bak" "C:\Users\alice\Desktop\"
+```
+### 4a-5. Limits of the Move tab
+- It works **on the computer where SQL Server runs** (it needs that computer's disks). For a remote server use `scp`/SMB, or run the tool on the server and reach the page through an SSH tunnel (§4).
+- **Docker/containers:** the SQL Server user and folders are inside the container; mount a volume (`-v /host/backups:/backups`) and give the container user (`mssql`, uid 10001) access to that host folder.
+- **SELinux/AppArmor** (RHEL etc.): if a copy is correct but SQL Server still cannot read it, the file's security label may be wrong: `sudo restorecon -v <file>`.
+- On Windows, files on **network shares** need the *service account* (not you) to have share permission; local folders are far simpler.
+
+---
+
 ## 5. Step-by-step recipes
 
 ### A. Ubuntu (Linux) backup → restore on Windows
-1. **On Ubuntu:** run the tool → *Create a backup* → pick the database → **Create backup**.
-   The file is named like `Sales_20261127_101500_sql16_linux.bak` (name carries the SQL version on purpose).
-   It is owned by user `mssql`, so to copy it out:
-   ```bash
-   sudo cp /var/opt/mssql/data/Sales_*.bak ~/ && sudo chown $USER ~/Sales_*.bak
-   sha256sum ~/Sales_*.bak
-   scp ~/Sales_*.bak you@windows-pc:C:/Backups/       # or WinSCP / SMB share
-   ```
-2. **On Windows:** compare `Get-FileHash C:\Backups\Sales_*.bak -Algorithm SHA256` with the Linux value.
-3. Run the tool on Windows → Connect to the Windows SQL Server → type `C:\Backups\Sales_....bak` → **Analyze**.
-   *Why Analyze:* it confirms the Windows server is the **same or newer version** than the Linux one that made the backup.
-4. Check the mapping table: `/var/opt/mssql/data/Sales.mdf` → `C:\Program Files\Microsoft SQL Server\MSSQL16.MSSQLSERVER\MSSQL\DATA\Sales.mdf`. → **Restore now**.
+1. **On Ubuntu:** `python run.py gui` → Connect → **Create a backup** → pick the database → **Create backup**.
+2. Click **"Next: put it on a Desktop, ready for the other platform"** → choose **Windows** → keep the suggested `C:\SQLBackups` (or type where the file will sit on the Windows machine) → pick the Desktop → **Prepare package**.
+   *(The tool copies the file out of `/var/opt/mssql/...` with sudo and makes **you** the owner — no `chown` by hand.)*
+3. Send the package folder to the Windows machine (USB, network share, `scp`). Optional: compare `Get-FileHash` with `SHA256SUMS.txt`.
+4. **On Windows:** copy the `.bak` to `C:\SQLBackups`, let the service read it (command in `README-RESTORE.txt`), open `RESTORE_*.sql` in SSMS → **Execute**. Done: version check, new paths and restore happen in the script. (Or use the tool on Windows: Restore → Analyze → Restore now.)
 
 ### B. Windows backup → restore on Ubuntu
-1. **On Windows:** tool → *Create a backup* (or use your normal backup; any full `.bak` works).
-2. Copy to Ubuntu:
-   ```powershell
-   scp C:\Backups\Sales.bak you@ubuntu:/tmp/
-   ```
-   ```bash
-   sudo mkdir -p /var/opt/mssql/backups
-   sudo mv /tmp/Sales.bak /var/opt/mssql/backups/
-   sudo chown -R mssql:mssql /var/opt/mssql/backups     # the service user must own/read it
-   ```
-   *Why `chown`:* the **`mssql` user** opens the file. A file in your home directory usually causes error 3201 / OS error 5 or 13.
-3. Run the tool on Ubuntu → Connect → type `/var/opt/mssql/backups/Sales.bak` → **Analyze** → **Restore now**.
-   Behind the scenes: `C:\Program Files\...\Sales.mdf` becomes `/var/opt/mssql/data/Sales.mdf`.
+1. **On Windows:** take the backup (this tool's *Create a backup*, or any normal full `.bak`) and, in **Move / hand-off → B**, choose **Linux** to get a package whose script uses `/var/opt/mssql/backups/...`. Copy the folder to Ubuntu (`scp -r`).
+2. **On Ubuntu:** run the tool → **Move / hand-off → A** → direction *INTO the SQL Server folder* → pick the `.bak` from your Desktop → **Copy**. (SQL Server's user `mssql` becomes the owner automatically.)
+3. **Restore** tab → the path is already filled in → **Analyze** → **Restore now**. Behind the scenes `C:\Program Files\...\Sales.mdf` becomes `/var/opt/mssql/data/Sales.mdf`.
 
 ### C. Restore under a different name (side-by-side copy)
 Type a *Target database name*. Files whose names start with the old name are renamed too, so two databases never fight over one file.
@@ -364,6 +438,10 @@ The tool prints these reminders; here is the detail.
 | *Login timeout expired* | Wrong host/port, service stopped, firewall (TCP 1433). Linux: `systemctl status mssql-server`. |
 | *certificate verify failed* | Tick **Trust server certificate**. |
 | Error 3201 + OS error 5/13 | Permissions: `sudo chown mssql:mssql <file>`; Windows: service account needs Read. |
+| Error 3201 / OS error 5 or 13 after copying to my Desktop | SQL Server cannot read your Desktop. Use **Move / hand-off → A** (§4a). |
+| *Administrator (sudo) password needed* | Type it in the Move tab, or do the one-time setup (§4a-1) so it is never needed again. |
+| *Administrator permission was not granted* (Windows) | Click **Yes** on the prompt, or start the terminal as Administrator. |
+| *… is a different computer* | The Move tab works only on the SQL Server machine (§4a-5). |
 | Error 3169 | Backup newer than server (§9). |
 | Error 33111 | TDE certificate missing (§10). |
 | Folder list empty | The login can't run `xp_dirtree`, or the service account can't list it. Type the path manually. |
@@ -371,7 +449,7 @@ The tool prints these reminders; here is the detail.
 | Restore killed midway | DB stays *Restoring*: re-run, or `DROP DATABASE [x];` |
 
 **Known limits (honest list)**
-- Not exercised against a live SQL Server by the author; logic is unit-tested with a simulated server (`python -m unittest discover -s tests -v`). Use **Analyze** first.
+- Not exercised against a live SQL Server (or real sudo / UAC prompts) by the author; logic is unit-tested with a simulated server (`python -m unittest discover -s tests -v`, 33 tests). Use **Analyze** first.
 - Windows Integrated Authentication only works when the *tool* runs on Windows; from Linux use SQL logins (Kerberos not configured by the tool).
 - Disk free-space is **not** pre-checked (SQL Server reports error 112 / 5149 if full): ensure free space ≥ the sum of file sizes shown in the file list.
 - Partial/file-group backups, tail-log backups, `STOPAT` point-in-time, and snapshot (VSS) backups are not handled automatically; use the generated T-SQL as a starting point.
@@ -395,5 +473,8 @@ mssql_xplat/
   engine.py             analysis, plan, restore, backup
   web.py / page.py      browser interface
   cli.py                command line
-tests/test_core.py      20 tests, no SQL Server needed
+  handoff.py            restore script / instructions / manifest for the other platform
+  transfer.py           permission-aware copy/move (sudo / UAC), desktop discovery, packaging
+tests/test_core.py      logic tests, no SQL Server needed
+tests/test_transfer.py  file-transfer + hand-off tests, no root needed
 ```

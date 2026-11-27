@@ -15,7 +15,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import engine, paths
+from . import engine, paths, transfer
 from .page import PAGE
 
 JOBS = {}
@@ -31,6 +31,8 @@ def _api_connect(b):
 
 
 def _api_ls(b):
+    if b.get("local"):
+        return transfer.list_local(b.get("path"))
     conn = engine.connect(b["conn"])
     try:
         srv = engine.get_server_info(conn)
@@ -62,6 +64,10 @@ ROUTES = {
     "/api/analyze": _api_analyze,
     "/api/restore": lambda b: _start(engine.execute_restore, b),
     "/api/backup": lambda b: _start(engine.execute_backup, b),
+    "/api/transfer/info": lambda b: transfer.transfer_info(b["conn"]),
+    "/api/transfer/move": lambda b: _start(transfer.execute_move, b),
+    "/api/transfer/handoff": lambda b: _start(transfer.execute_handoff, b),
+    "/api/transfer/setup": lambda b: _start(transfer.execute_setup, b),
 }
 
 
